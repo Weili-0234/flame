@@ -554,30 +554,36 @@ class LaCTSWIGLULayer(nn.Module):
                         fw_x = mlp_output
         else:
             # New end-to-end TTT approach
-            # Use manual backprop for stacked MLPs (r>1) without residual connections to save memory
+            # Use manual backprop fast path for training to save memory
+            # Now supports residual connections and r=1 as well
             use_manual_backprop = (
                 self.training and 
-                self.r > 1 and 
-                not self.residual_ttt  # Now supports both full-rank and low-rank
+                self.r >= 1
             )
             
             if use_manual_backprop:
                 # Use memory-efficient manual backprop
                 from .ttt_fast_path import apply_stacked_ttt_function
-                
-                # Collect initial weights
-                initial_w0s = [mlp.w0 for mlp in self.stacked_mlps]
-                initial_w1s = [mlp.w1 for mlp in self.stacked_mlps]
-                initial_w2s = [mlp.w2 for mlp in self.stacked_mlps]
-                
+
+                # Collect initial weights (supports both r==1 and r>1)
+                if self.r == 1:
+                    initial_w0s = [self.w0]
+                    initial_w1s = [self.w1]
+                    initial_w2s = [self.w2]
+                else:
+                    initial_w0s = [mlp.w0 for mlp in self.stacked_mlps]
+                    initial_w1s = [mlp.w1 for mlp in self.stacked_mlps]
+                    initial_w2s = [mlp.w2 for mlp in self.stacked_mlps]
+
                 # Create config dict
                 config = {
                     'chunk_size': self.lact_chunk_size,
                     'r': self.r,
                     'use_muon': self.use_muon,
                     'w0_w2_low_rank': self.w0_w2_low_rank,
+                    'residual_ttt': self.residual_ttt,
                 }
-                
+
                 fw_x = apply_stacked_ttt_function(
                     initial_w0s, initial_w1s, initial_w2s,
                     fast_q, fast_k, fast_v,

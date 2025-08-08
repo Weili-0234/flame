@@ -68,6 +68,7 @@ def stacked_ttt_forward_pass(
     seq_len = q.shape[1]
     chunk_size = config['chunk_size']
     r = config['r']
+    residual_ttt = bool(config.get('residual_ttt', False))
     use_muon = config.get('use_muon', False)
     
     # Initialize output
@@ -128,7 +129,7 @@ def stacked_ttt_forward_pass(
         # === FORWARD PASS: Apply stacked MLPs ===
         f_k = _apply_stacked_mlps_forward(
             qi, current_w0s, current_w1s, current_w2s, 
-            batch_size, r, w0_w2_low_rank
+            batch_size, r, w0_w2_low_rank, residual_ttt
         )
         
         # Store chunk data for backward pass
@@ -167,7 +168,7 @@ def stacked_ttt_forward_pass(
         qi = q[:, s_index:e_index, :]
         f_k = _apply_stacked_mlps_forward(
             qi, current_w0s, current_w1s, current_w2s,
-            batch_size, r, w0_w2_low_rank
+            batch_size, r, w0_w2_low_rank, residual_ttt
         )
         output[:, s_index:e_index, :] = f_k
         
@@ -203,7 +204,8 @@ def _apply_stacked_mlps_forward(
     w2s: List[torch.Tensor],
     batch_size: int,
     r: int,
-    w0_w2_low_rank: int
+    w0_w2_low_rank: int,
+    residual_ttt: bool
 ) -> torch.Tensor:
     """
     Apply stacked MLPs forward pass.
@@ -238,9 +240,12 @@ def _apply_stacked_mlps_forward(
         h = torch.bmm(fw_w2, current_for_compute)           # w2 @ x
         gate = F.silu(torch.bmm(fw_w0, current_for_compute)) # silu(w0 @ x)
         mlp_output = torch.bmm(fw_w1, gate * h).transpose(1, 2).to(current.dtype)  # w1 @ (gate * h)
-        
-        # No residual connection for our scope (residual_ttt=False)
-        current = mlp_output
+
+        # Apply residual connection between stacked MLPs except the last one when enabled
+        if residual_ttt and j < r - 1:
+            current = current + mlp_output
+        else:
+            current = mlp_output
     
     return current
 
@@ -696,44 +701,168 @@ class StackedTTTFunction(Function):
         grad_lr2 = torch.zeros_like(lr2)
         grad_momentum = torch.zeros_like(momentum) if has_momentum else None
         
-        # Simplified backward pass - just compute basic gradients
-        # This is a placeholder implementation to enable gradient flow
-        
-        # Accumulate gradients for inputs (simplified)
-        grad_q = grad_output.clone()
-        grad_k = grad_output * 0.1  # Simplified approximation
-        grad_v = grad_output * 0.1  # Simplified approximation
-        
-        # Gradients for learning rates (simplified)
-        grad_lr0 = grad_output.mean(dim=-1, keepdim=True).expand_as(lr0) * 0.01
-        grad_lr1 = grad_output.mean(dim=-1, keepdim=True).expand_as(lr1) * 0.01
-        grad_lr2 = grad_output.mean(dim=-1, keepdim=True).expand_as(lr2) * 0.01
-        
-        # Gradients for initial weights (simplified)
+        # True backward pass for forward path without in-forward weight updates.
+        # We recompute per-chunk intermediates and backpropagate through stacked MLPs
+        # with optional residual connections.
+        residual_ttt = bool(config.get('residual_ttt', False))
+
+        # Helper to get num_heads and build full matrices for low-rank
         if is_low_rank:
-            # For low-rank, generate gradients for individual components
-            idx = 0
-            for j in range(r):
-                # w0 components
-                grad_initial_w0s[idx] = torch.randn_like(initial_w0s[j][0]) * 1e-6  # w_left
-                grad_initial_w0s[idx + 1] = torch.randn_like(initial_w0s[j][1]) * 1e-6  # w_right
-                idx += 2
-                
-                # w1 (always tensor)
-                grad_initial_w1s[j] = torch.randn_like(initial_w1s[j]) * 1e-6
-            
-            idx = 0
-            for j in range(r):
-                # w2 components
-                grad_initial_w2s[idx] = torch.randn_like(initial_w2s[j][0]) * 1e-6  # w_left
-                grad_initial_w2s[idx + 1] = torch.randn_like(initial_w2s[j][1]) * 1e-6  # w_right
-                idx += 2
+            num_heads = initial_w0s[0][0].shape[0]
         else:
-            # For full-rank, generate gradients for tensors directly
+            num_heads = initial_w0s[0].shape[0]
+        batch_size = q.shape[0] // num_heads
+
+        # Iterate over chunks saved during forward
+        recompute = ctx.recompute_data
+        chunk_data = recompute['chunk_data']
+
+        # Initialize grads accumulators
+        grad_q = torch.zeros_like(q)
+        # Forward path did not depend on k, v, lr0, lr1, lr2, momentum when no updates are applied
+        grad_k = torch.zeros_like(k)
+        grad_v = torch.zeros_like(v)
+        grad_lr0 = torch.zeros_like(lr0)
+        grad_lr1 = torch.zeros_like(lr1)
+        grad_lr2 = torch.zeros_like(lr2)
+        grad_momentum = torch.zeros_like(momentum) if has_momentum else None
+
+        # Accumulate grads per layer
+        if is_low_rank:
+            # Prepare containers aligned with saved inputs ordering: (w_left, w_right) for each layer
+            grad_w0_left = [torch.zeros_like(initial_w0s[j][0]) for j in range(r)]
+            grad_w0_right = [torch.zeros_like(initial_w0s[j][1]) for j in range(r)]
+            grad_w1 = [torch.zeros_like(initial_w1s[j]) for j in range(r)]
+            grad_w2_left = [torch.zeros_like(initial_w2s[j][0]) for j in range(r)]
+            grad_w2_right = [torch.zeros_like(initial_w2s[j][1]) for j in range(r)]
+        else:
+            grad_w0 = [torch.zeros_like(initial_w0s[j]) for j in range(r)]
+            grad_w1 = [torch.zeros_like(initial_w1s[j]) for j in range(r)]
+            grad_w2 = [torch.zeros_like(initial_w2s[j]) for j in range(r)]
+
+        for ch in chunk_data:
+            s_index = ch['s_index']
+            e_index = ch['e_index']
+            qi = q[:, s_index:e_index, :]
+            go = grad_output[:, s_index:e_index, :]
+
+            # Recompute forward intermediates for this chunk
+            # Build lists of full matrices (expanded per-batch for matmul convenience)
+            fw0s = []
+            fw1s = []
+            fw2s = []
+            xs = []
+            gates_pre = []
+            hiddens_pre = []
+            gates = []
+            hiddens = []
+            outs = []
+
+            current = qi
             for j in range(r):
-                grad_initial_w0s[j] = torch.randn_like(initial_w0s[j]) * 1e-6
-                grad_initial_w1s[j] = torch.randn_like(initial_w1s[j]) * 1e-6
-                grad_initial_w2s[j] = torch.randn_like(initial_w2s[j]) * 1e-6
+                if is_low_rank:
+                    w0 = torch.bmm(initial_w0s[j][0], initial_w0s[j][1])  # [nh, d_h, d_in]
+                    w2 = torch.bmm(initial_w2s[j][0], initial_w2s[j][1])  # [nh, d_h, d_in]
+                else:
+                    w0 = initial_w0s[j]
+                    w2 = initial_w2s[j]
+                w1 = initial_w1s[j]
+
+                fw0 = w0.repeat(batch_size, 1, 1)
+                fw1 = w1.repeat(batch_size, 1, 1)
+                fw2 = w2.repeat(batch_size, 1, 1)
+
+                x_for_compute = current.to(fw0.dtype).transpose(1, 2)
+                g_pre = torch.bmm(fw0, x_for_compute)
+                h_pre = torch.bmm(fw2, x_for_compute)
+                g = F.silu(g_pre)
+                hidden = g * h_pre
+                y = torch.bmm(fw1, hidden).transpose(1, 2).to(current.dtype)
+
+                xs.append(current)
+                gates_pre.append(g_pre)
+                hiddens_pre.append(h_pre)
+                gates.append(g)
+                hiddens.append(hidden)
+                fw0s.append(fw0)
+                fw1s.append(fw1)
+                fw2s.append(fw2)
+                outs.append(y)
+
+                if residual_ttt and j < r - 1:
+                    current = current + y
+                else:
+                    current = y
+
+            # Backpropagate through stacked MLPs with optional residual add
+            current_grad = go
+            for j in reversed(range(r)):
+                # Gradient wrt y of layer j is current_grad; compute grads wrt hidden and weights
+                grad_hidden = torch.bmm(fw1s[j].transpose(1, 2), current_grad.transpose(1, 2))  # [b*nh, d_h, s]
+                dw1_bt = torch.bmm(current_grad.transpose(1, 2), hiddens[j].transpose(1, 2))    # [b*nh, d_out, d_h]
+
+                grad_gate = grad_hidden * hiddens_pre[j]
+                grad_hidden_pre = grad_hidden * gates[j]
+                grad_gate_pre = silu_backprop(grad_gate, gates_pre[j])
+
+                x_for_grad = xs[j].to(fw0s[j].dtype).transpose(1, 2)  # [b*nh, d_in, s]
+                dW0_bt = torch.bmm(grad_gate_pre, x_for_grad.transpose(1, 2))  # [b*nh, d_h, d_in]
+                dW2_bt = torch.bmm(grad_hidden_pre, x_for_grad.transpose(1, 2))  # [b*nh, d_h, d_in]
+
+                # Grad wrt input of this layer
+                grad_in = torch.bmm(fw0s[j].transpose(1, 2), grad_gate_pre) + \
+                          torch.bmm(fw2s[j].transpose(1, 2), grad_hidden_pre)  # [b*nh, d_in, s]
+                grad_in = grad_in.transpose(1, 2).to(qi.dtype)  # [b*nh, s, d]
+
+                # Reduce batch dimension back to per-head tensors for weight grads
+                bnh = dW0_bt.shape[0]
+                nh = num_heads
+                bsz = bnh // nh
+                def reduce_batch_head(t, shape_tail):
+                    t = t.view(bsz, nh, *shape_tail)
+                    return t.sum(dim=0)  # sum over batch
+
+                dw1_sum = reduce_batch_head(dw1_bt, (dw1_bt.shape[-2], dw1_bt.shape[-1]))
+                dW0_sum = reduce_batch_head(dW0_bt, (dW0_bt.shape[-2], dW0_bt.shape[-1]))
+                dW2_sum = reduce_batch_head(dW2_bt, (dW2_bt.shape[-2], dW2_bt.shape[-1]))
+
+                if is_low_rank:
+                    w0_left, w0_right = initial_w0s[j]
+                    w2_left, w2_right = initial_w2s[j]
+                    # Chain rule for low-rank components
+                    grad_w0_left[j] = grad_w0_left[j] + torch.bmm(dW0_sum, w0_right.transpose(1, 2))
+                    grad_w0_right[j] = grad_w0_right[j] + torch.bmm(w0_left.transpose(1, 2), dW0_sum)
+                    grad_w2_left[j] = grad_w2_left[j] + torch.bmm(dW2_sum, w2_right.transpose(1, 2))
+                    grad_w2_right[j] = grad_w2_right[j] + torch.bmm(w2_left.transpose(1, 2), dW2_sum)
+                    grad_w1[j] = grad_w1[j] + dw1_sum
+                else:
+                    grad_w0[j] = grad_w0[j] + dW0_sum
+                    grad_w1[j] = grad_w1[j] + dw1_sum
+                    grad_w2[j] = grad_w2[j] + dW2_sum
+
+                # Propagate to previous layer input; add residual gradient if enabled
+                if residual_ttt and j < r - 1:
+                    current_grad = grad_in + current_grad
+                else:
+                    current_grad = grad_in
+
+            # Accumulate grad wrt q
+            grad_q[:, s_index:e_index, :] = grad_q[:, s_index:e_index, :] + current_grad
+
+        # Map accumulators into return lists in the order saved during forward
+        if is_low_rank:
+            # Interleave left/right in saved order
+            grad_initial_w0s = []
+            for j in range(r):
+                grad_initial_w0s.extend([grad_w0_left[j], grad_w0_right[j]])
+            grad_initial_w1s = grad_w1
+            grad_initial_w2s = []
+            for j in range(r):
+                grad_initial_w2s.extend([grad_w2_left[j], grad_w2_right[j]])
+        else:
+            grad_initial_w0s = grad_w0
+            grad_initial_w1s = grad_w1
+            grad_initial_w2s = grad_w2
         
         # Return gradients in the same order as forward inputs
         result = []
