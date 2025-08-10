@@ -84,6 +84,12 @@ def test_training_with_config(test_torch_compile=False, seq_len=512):
     if test_torch_compile:
         print(f"\n🔧 Applying torch.compile to model...")
         try:
+            # Patch FLA utils for compile compatibility
+            try:
+                import flame.compile_patches  # noqa: F401
+                print("✓ Applied compile patches for FLA utils")
+            except Exception as e:
+                print(f"⚠️ Failed to apply compile patches: {e}")
             # Compile the model with different backends/modes for robustness
             model = torch.compile(model, mode="default", backend="inductor")
             print(f"✓ torch.compile applied successfully!")

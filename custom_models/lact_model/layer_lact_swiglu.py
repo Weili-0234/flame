@@ -160,6 +160,8 @@ class LaCTSWIGLULayer(nn.Module):
         fw_init_gain: float = None, # init the fast weights
         r: int = None,  # Number of stacked SwiGLU MLPs
         residual_ttt: bool = None,  # Whether to use residual connections between stacked MLPs
+        manual_ttt_grad_mode: str = None,  # "none" | "fo" | "full"
+        ttt_time_ckpt_interval: int = None,
     ):
         # Use config values if provided, otherwise use individual parameters
         if config is not None:
@@ -187,6 +189,8 @@ class LaCTSWIGLULayer(nn.Module):
             fw_init_gain = config.fw_init_gain
             r = config.r
             residual_ttt = config.residual_ttt
+            manual_ttt_grad_mode = getattr(config, 'manual_ttt_grad_mode', 'fo')
+            ttt_time_ckpt_interval = getattr(config, 'ttt_time_ckpt_interval', 4)
         else:
             self.config = None
             # Set default values for backward compatibility
@@ -213,6 +217,8 @@ class LaCTSWIGLULayer(nn.Module):
             if fw_init_gain is None: fw_init_gain = 0.5
             if r is None: r = 1
             if residual_ttt is None: residual_ttt = False
+            if manual_ttt_grad_mode is None: manual_ttt_grad_mode = 'fo'
+            if ttt_time_ckpt_interval is None: ttt_time_ckpt_interval = 4
         
         super().__init__()
 
@@ -256,6 +262,8 @@ class LaCTSWIGLULayer(nn.Module):
         self.fw_init_gain = fw_init_gain
         self.r = r
         self.residual_ttt = residual_ttt
+        self.manual_ttt_grad_mode = manual_ttt_grad_mode
+        self.ttt_time_ckpt_interval = int(ttt_time_ckpt_interval)
 
         # Initialize stacked TTT architecture
         if r == 1:
@@ -554,21 +562,30 @@ class LaCTSWIGLULayer(nn.Module):
                         fw_x = mlp_output
         else:
             # New end-to-end TTT approach
-            # Use manual backprop for stacked MLPs (r>1) without residual connections to save memory
+            # Use memory-efficient manual backprop for r>=1 (supports residual and low-rank)
             use_manual_backprop = (
                 self.training and 
-                self.r > 1 and 
-                not self.residual_ttt  # Now supports both full-rank and low-rank
+                self.r >= 1
             )
             
             if use_manual_backprop:
                 # Use memory-efficient manual backprop
-                from .ttt_fast_path import apply_stacked_ttt_function
+                from .ttt_fast_path import apply_stacked_ttt_function, apply_ttt_fo_time_ckpt
                 
-                # Collect initial weights
-                initial_w0s = [mlp.w0 for mlp in self.stacked_mlps]
-                initial_w1s = [mlp.w1 for mlp in self.stacked_mlps]
-                initial_w2s = [mlp.w2 for mlp in self.stacked_mlps]
+                # Collect initial weights (works for r==1 and r>1)
+                if self.r == 1:
+                    if self.w0_w2_low_rank > 0:
+                        initial_w0s = [self.w0]
+                        initial_w1s = [self.w1]
+                        initial_w2s = [self.w2]
+                    else:
+                        initial_w0s = [self.w0]
+                        initial_w1s = [self.w1]
+                        initial_w2s = [self.w2]
+                else:
+                    initial_w0s = [mlp.w0 for mlp in self.stacked_mlps]
+                    initial_w1s = [mlp.w1 for mlp in self.stacked_mlps]
+                    initial_w2s = [mlp.w2 for mlp in self.stacked_mlps]
                 
                 # Create config dict
                 config = {
@@ -576,14 +593,24 @@ class LaCTSWIGLULayer(nn.Module):
                     'r': self.r,
                     'use_muon': self.use_muon,
                     'w0_w2_low_rank': self.w0_w2_low_rank,
+                    'residual_ttt': self.residual_ttt,
                 }
                 
-                fw_x = apply_stacked_ttt_function(
-                    initial_w0s, initial_w1s, initial_w2s,
-                    fast_q, fast_k, fast_v,
-                    fw_lr3, fw_lr1, fw_lr2,  # Note: lr order is lr0, lr1, lr2 in function
-                    momentum, config
-                )
+                if (self.r == 1 and self.w0_w2_low_rank <= 0 and not self.residual_ttt and not self.use_momentum and self.manual_ttt_grad_mode == 'fo'):
+                    # Phase 1 path: FO manual inner loop with time checkpointing (r=1, full-rank, no residual, no momentum)
+                    fw_x = apply_ttt_fo_time_ckpt(
+                        self.w0, self.w1, self.w2,
+                        fast_q, fast_k, fast_v,
+                        fw_lr1, fw_lr2, fw_lr3,
+                        self.lact_chunk_size, self.ttt_time_ckpt_interval
+                    )
+                else:
+                    fw_x = apply_stacked_ttt_function(
+                        initial_w0s, initial_w1s, initial_w2s,
+                        fast_q, fast_k, fast_v,
+                        fw_lr3, fw_lr1, fw_lr2,  # Note: lr order is lr0, lr1, lr2 in function
+                        momentum, config
+                    )
             else:
                 # Use standard autograd approach
                 fw_x = self._end_to_end_ttt_update(

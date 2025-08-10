@@ -34,6 +34,7 @@ log.*
 
 # pycache
 __pycache__
+/custom_models/lact_model/__pycache__
 
 # saved model
 *.pkl

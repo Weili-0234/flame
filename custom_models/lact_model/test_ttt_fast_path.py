@@ -128,6 +128,117 @@ def reference_forward_pass(w0s, w1s, w2s, q, k, v, lr0, lr1, lr2, momentum, conf
     
     return output
 
+def reference_forward_no_update_fullrank(w0s, w1s, w2s, q, config):
+    """Reference forward used for gradient correctness when not performing updates.
+    Applies stacked MLPs with optional residual across chunks, matching manual path semantics.
+    """
+    batch_heads, seq_len, d_in = q.shape
+    num_heads = w0s[0].shape[0]
+    batch_size = batch_heads // num_heads
+    r = config['r']
+    chunk_size = config['chunk_size']
+    residual_ttt = config.get('residual_ttt', False)
+
+    output = torch.zeros_like(q)
+    e_index = 0
+    for i in range(0, seq_len - chunk_size, chunk_size):
+        s_index = i
+        e_index = s_index + chunk_size
+        qi = q[:, s_index:e_index, :]
+        current = qi
+        for j in range(r):
+            fw_w0 = w0s[j].repeat(batch_size, 1, 1)
+            fw_w1 = w1s[j].repeat(batch_size, 1, 1)
+            fw_w2 = w2s[j].repeat(batch_size, 1, 1)
+            x_for_compute = current.to(fw_w0.dtype).transpose(1, 2)
+            gpre = torch.bmm(fw_w0, x_for_compute)
+            hpre = torch.bmm(fw_w2, x_for_compute)
+            g = F.silu(gpre)
+            hid = g * hpre
+            y = torch.bmm(fw_w1, hid).transpose(1, 2).to(current.dtype)
+            if residual_ttt and (r > 1) and (j < r - 1):
+                current = current + y
+            else:
+                current = y
+        output[:, s_index:e_index, :] = current
+    s_index = e_index
+    e_index = seq_len
+    if s_index < seq_len:
+        qi = q[:, s_index:e_index, :]
+        current = qi
+        for j in range(r):
+            fw_w0 = w0s[j].repeat(batch_size, 1, 1)
+            fw_w1 = w1s[j].repeat(batch_size, 1, 1)
+            fw_w2 = w2s[j].repeat(batch_size, 1, 1)
+            x_for_compute = current.to(fw_w0.dtype).transpose(1, 2)
+            gpre = torch.bmm(fw_w0, x_for_compute)
+            hpre = torch.bmm(fw_w2, x_for_compute)
+            g = F.silu(gpre)
+            hid = g * hpre
+            y = torch.bmm(fw_w1, hid).transpose(1, 2).to(current.dtype)
+            if residual_ttt and (r > 1) and (j < r - 1):
+                current = current + y
+            else:
+                current = y
+        output[:, s_index:e_index, :] = current
+    return output
+
+def reference_forward_no_update_lowrank(w0_lefts, w0_rights, w1s, w2_lefts, w2_rights, q, config):
+    batch_heads, seq_len, d_in = q.shape
+    num_heads = w0_lefts[0].shape[0]
+    batch_size = batch_heads // num_heads
+    r = config['r']
+    chunk_size = config['chunk_size']
+    residual_ttt = config.get('residual_ttt', False)
+
+    output = torch.zeros_like(q)
+    e_index = 0
+    for i in range(0, seq_len - chunk_size, chunk_size):
+        s_index = i
+        e_index = s_index + chunk_size
+        qi = q[:, s_index:e_index, :]
+        current = qi
+        for j in range(r):
+            w0_full = torch.bmm(w0_lefts[j], w0_rights[j])
+            w2_full = torch.bmm(w2_lefts[j], w2_rights[j])
+            fw_w0 = w0_full.repeat(batch_size, 1, 1)
+            fw_w1 = w1s[j].repeat(batch_size, 1, 1)
+            fw_w2 = w2_full.repeat(batch_size, 1, 1)
+            x_for_compute = current.to(fw_w0.dtype).transpose(1, 2)
+            gpre = torch.bmm(fw_w0, x_for_compute)
+            hpre = torch.bmm(fw_w2, x_for_compute)
+            g = F.silu(gpre)
+            hid = g * hpre
+            y = torch.bmm(fw_w1, hid).transpose(1, 2).to(current.dtype)
+            if residual_ttt and (r > 1) and (j < r - 1):
+                current = current + y
+            else:
+                current = y
+        output[:, s_index:e_index, :] = current
+    s_index = e_index
+    e_index = seq_len
+    if s_index < seq_len:
+        qi = q[:, s_index:e_index, :]
+        current = qi
+        for j in range(r):
+            w0_full = torch.bmm(w0_lefts[j], w0_rights[j])
+            w2_full = torch.bmm(w2_lefts[j], w2_rights[j])
+            fw_w0 = w0_full.repeat(batch_size, 1, 1)
+            fw_w1 = w1s[j].repeat(batch_size, 1, 1)
+            fw_w2 = w2_full.repeat(batch_size, 1, 1)
+            x_for_compute = current.to(fw_w0.dtype).transpose(1, 2)
+            gpre = torch.bmm(fw_w0, x_for_compute)
+            hpre = torch.bmm(fw_w2, x_for_compute)
+            g = F.silu(gpre)
+            hid = g * hpre
+            y = torch.bmm(fw_w1, hid).transpose(1, 2).to(current.dtype)
+            if residual_ttt and (r > 1) and (j < r - 1):
+                current = current + y
+            else:
+                current = y
+        output[:, s_index:e_index, :] = current
+    return output
+
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_stacked_ttt_function_basic():
@@ -291,6 +402,230 @@ def test_memory_efficiency():
     # Basic correctness check
     assert output.shape == q.shape
     assert not torch.isnan(output).any()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_manual_backprop_supports_residual_r1():
+    """Verify the manual path runs with residual_ttt=True when r=1 (API support + gradients)."""
+    device = 'cuda'
+    torch.manual_seed(0)
+
+    r = 1
+    num_heads = 2
+    batch_size = 1
+    seq_len = 16
+    d_h = 8
+    d_in = 8
+    d_out = 8
+    lr_dim = 1
+    chunk_size = 8
+
+    w0s, w1s, w2s = create_test_weights(r, num_heads, d_h, d_in, d_out, device)
+    q, k, v, lr0, lr1, lr2, momentum = create_test_inputs(
+        batch_size * num_heads, seq_len, d_in, lr_dim, device
+    )
+
+    config = {
+        'chunk_size': chunk_size,
+        'r': r,
+        'use_muon': False,
+        'w0_w2_low_rank': -1,
+        'residual_ttt': True,
+    }
+
+    with torch.cuda.device(0):
+        out = apply_stacked_ttt_function(
+            w0s, w1s, w2s, q, k, v, lr0, lr1, lr2, momentum, config
+        )
+        assert out.shape == q.shape
+        loss = out.sum()
+        loss.backward()
+
+    print("✓ Manual backprop supports residual_ttt for r=1")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_residual_changes_output_r2():
+    """Residual connections in stacked MLPs (r=2) should change the forward output."""
+    device = 'cuda'
+    torch.manual_seed(0)
+
+    r = 2
+    num_heads = 2
+    batch_size = 1
+    seq_len = 16
+    d_h = 8
+    d_in = 8
+    d_out = 8
+    lr_dim = 1
+    chunk_size = 8
+
+    w0s, w1s, w2s = create_test_weights(r, num_heads, d_h, d_in, d_out, device)
+    q, k, v, lr0, lr1, lr2, momentum = create_test_inputs(
+        batch_size * num_heads, seq_len, d_in, lr_dim, device
+    )
+
+    config_no_res = {
+        'chunk_size': chunk_size,
+        'r': r,
+        'use_muon': False,
+        'w0_w2_low_rank': -1,
+        'residual_ttt': False,
+    }
+    config_res = {
+        'chunk_size': chunk_size,
+        'r': r,
+        'use_muon': False,
+        'w0_w2_low_rank': -1,
+        'residual_ttt': True,
+    }
+
+    with torch.cuda.device(0):
+        out_no_res = apply_stacked_ttt_function(
+            w0s, w1s, w2s, q, k, v, lr0, lr1, lr2, momentum, config_no_res
+        )
+        out_res = apply_stacked_ttt_function(
+            w0s, w1s, w2s, q, k, v, lr0, lr1, lr2, momentum, config_res
+        )
+
+    # With identical weights and inputs, residual=True should yield different outputs for r=2
+    assert out_no_res.shape == out_res.shape
+    assert not torch.allclose(out_no_res, out_res, atol=1e-6), "Residual path must change output for r=2"
+
+    print("✓ Residual connection changes output for r=2 in manual path")
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize(
+    "r,residual_ttt,seq_len,chunk_size,d_in,d_h,d_out,num_heads,batch_size",
+    [
+        (1, False, 17, 7, 8, 8, 8, 2, 1),
+        (1, True, 19, 5, 8, 8, 8, 2, 1),
+        (2, False, 21, 6, 8, 16, 8, 2, 1),
+        (2, True, 23, 8, 8, 16, 8, 2, 1),
+    ],
+)
+def test_grad_correctness_fullrank(r, residual_ttt, seq_len, chunk_size, d_in, d_h, d_out, num_heads, batch_size):
+    device = 'cuda'
+    torch.manual_seed(123)
+
+    # Build weights for manual and reference separately
+    w0s_m = [torch.randn(num_heads, d_h, d_in, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+    w1s_m = [torch.randn(num_heads, d_out, d_h, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+    w2s_m = [torch.randn(num_heads, d_h, d_in, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+
+    w0s_r = [w.clone().detach().requires_grad_(True) for w in w0s_m]
+    w1s_r = [w.clone().detach().requires_grad_(True) for w in w1s_m]
+    w2s_r = [w.clone().detach().requires_grad_(True) for w in w2s_m]
+
+    # Inputs
+    q = torch.randn(batch_size * num_heads, seq_len, d_in, device=device, dtype=torch.float16, requires_grad=False)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    lr_dim = 1
+    lr0 = torch.rand(batch_size * num_heads, seq_len, lr_dim, device=device, dtype=torch.float32, requires_grad=False) * 0.01
+    lr1 = torch.rand_like(lr0)
+    lr2 = torch.rand_like(lr0)
+    momentum = None
+
+    config = {
+        'chunk_size': chunk_size,
+        'r': r,
+        'use_muon': False,
+        'w0_w2_low_rank': -1,
+        'residual_ttt': residual_ttt,
+    }
+
+    # Manual function
+    out_m = apply_stacked_ttt_function(w0s_m, w1s_m, w2s_m, q, k, v, lr0, lr1, lr2, momentum, config)
+    loss_m = out_m.sum()
+    loss_m.backward()
+
+    # Reference autograd function
+    out_r = reference_forward_no_update_fullrank(w0s_r, w1s_r, w2s_r, q, config)
+    loss_r = out_r.sum()
+    loss_r.backward()
+
+    # Compare gradients
+    atol, rtol = 1e-3, 1e-3
+    for jm in range(r):
+        assert torch.allclose(w0s_m[jm].grad, w0s_r[jm].grad, atol=atol, rtol=rtol)
+        assert torch.allclose(w1s_m[jm].grad, w1s_r[jm].grad, atol=atol, rtol=rtol)
+        assert torch.allclose(w2s_m[jm].grad, w2s_r[jm].grad, atol=atol, rtol=rtol)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_grad_correctness_lowrank_residual():
+    device = 'cuda'
+    torch.manual_seed(321)
+
+    # Small low-rank test
+    r = 2
+    residual_ttt = True
+    seq_len = 17
+    chunk_size = 7
+    d_in = 8
+    d_h = 12
+    d_out = 8
+    num_heads = 2
+    batch_size = 1
+    rank = 4
+
+    # Low-rank components (manual path expects components passed in)
+    w0_left_m = [torch.randn(num_heads, d_h, rank, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+    w0_right_m = [torch.randn(num_heads, rank, d_in, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+    w2_left_m = [torch.randn(num_heads, d_h, rank, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+    w2_right_m = [torch.randn(num_heads, rank, d_in, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+    w1s_m = [torch.randn(num_heads, d_out, d_h, device=device, dtype=torch.float32, requires_grad=True) for _ in range(r)]
+
+    class LRWrap:
+        def __init__(self, wl, wr):
+            self.w_left = wl
+            self.w_right = wr
+    w0s_m = [LRWrap(wl, wr) for wl, wr in zip(w0_left_m, w0_right_m)]
+    w2s_m = [LRWrap(wl, wr) for wl, wr in zip(w2_left_m, w2_right_m)]
+
+    # Reference copies
+    w0_left_r = [w.clone().detach().requires_grad_(True) for w in w0_left_m]
+    w0_right_r = [w.clone().detach().requires_grad_(True) for w in w0_right_m]
+    w2_left_r = [w.clone().detach().requires_grad_(True) for w in w2_left_m]
+    w2_right_r = [w.clone().detach().requires_grad_(True) for w in w2_right_m]
+    w1s_r = [w.clone().detach().requires_grad_(True) for w in w1s_m]
+
+    q = torch.randn(batch_size * num_heads, seq_len, d_in, device=device, dtype=torch.float16, requires_grad=False)
+    k = torch.randn_like(q)
+    v = torch.randn_like(q)
+    lr_dim = 1
+    lr0 = torch.rand(batch_size * num_heads, seq_len, lr_dim, device=device, dtype=torch.float32, requires_grad=False) * 0.01
+    lr1 = torch.rand_like(lr0)
+    lr2 = torch.rand_like(lr0)
+    momentum = None
+
+    config = {
+        'chunk_size': chunk_size,
+        'r': r,
+        'use_muon': False,
+        'w0_w2_low_rank': rank,
+        'residual_ttt': residual_ttt,
+    }
+
+    # Manual function call
+    out_m = apply_stacked_ttt_function(w0s_m, w1s_m, w2s_m, q, k, v, lr0, lr1, lr2, momentum, config)
+    loss_m = out_m.sum()
+    loss_m.backward()
+
+    # Reference forward with autograd gradients to components
+    out_r = reference_forward_no_update_lowrank(w0_left_r, w0_right_r, w1s_r, w2_left_r, w2_right_r, q, config)
+    loss_r = out_r.sum()
+    loss_r.backward()
+
+    atol, rtol = 1e-3, 1e-3
+    for j in range(r):
+        assert torch.allclose(w0_left_m[j].grad, w0_left_r[j].grad, atol=atol, rtol=rtol)
+        assert torch.allclose(w0_right_m[j].grad, w0_right_r[j].grad, atol=atol, rtol=rtol)
+        assert torch.allclose(w2_left_m[j].grad, w2_left_r[j].grad, atol=atol, rtol=rtol)
+        assert torch.allclose(w2_right_m[j].grad, w2_right_r[j].grad, atol=atol, rtol=rtol)
+        assert torch.allclose(w1s_m[j].grad, w1s_r[j].grad, atol=atol, rtol=rtol)
 
 
 if __name__ == "__main__":

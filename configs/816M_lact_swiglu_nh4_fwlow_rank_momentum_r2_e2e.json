@@ -31,7 +31,7 @@
     "use_cache": true,
     "vocab_size": 32000,
     "r": 2,
-    "residual_ttt": false,
+    "residual_ttt": true,
     "greedy_ttt": false,
     "torch_dtype": "bfloat16"
 }
