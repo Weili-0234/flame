@@ -18,6 +18,7 @@ import torch.nn as nn
 from einops import rearrange, repeat
 
 from .ttt_operation import block_causal_lact_swiglu, prenorm_block_causal_lact_swiglu, l2_norm
+from .ttt_r2_operation import block_causal_lact_r2_residual_swiglu, prenorm_block_causal_lact_r2_residual_swiglu
 
 try:
     from flash_attn import flash_attn_func, flash_attn_varlen_func
@@ -118,6 +119,8 @@ class LaCTSWIGLULayer(nn.Module):
         use_momentum: bool = False,
         ttt_loss_type: str = "dot_product",
         fw_init_gain: float = 0.5, # init the fast weights
+        r: int = 1, # number of SwiGLU layers in TTT-MLP: 1=original, 2=two layers with residual
+        residual_ttt: bool = True, # whether to use residual connections (only used when r=2)
     ):
         super().__init__()
 
@@ -150,6 +153,8 @@ class LaCTSWIGLULayer(nn.Module):
         self.qkv_silu = qkv_silu
         self.ttt_prenorm = ttt_prenorm
         self.ttt_nope = ttt_nope
+        self.r = r
+        self.residual_ttt = residual_ttt
         
         d_in, d_out = self.fw_head_dim, self.fw_head_dim
         d_h = int(d_in * inter_multi)
@@ -163,6 +168,8 @@ class LaCTSWIGLULayer(nn.Module):
         # Low Rank parameterization of the fast weights.  
         # This is a compromise to keep the number of parameters low when comparing against baselines. 
         # Idealy, low-rank parameterization always hurts the performance. 
+        
+        # First layer weights (always present)
         if self.w0_w2_low_rank > 0:
             self.w0 = LowRankFastWeight(self.num_fw_heads, d_h, d_in, self.w0_w2_low_rank, init_gain=self.fw_init_gain, add_identity=True)
             self.w2 = LowRankFastWeight(self.num_fw_heads, d_h, d_in, self.w0_w2_low_rank, init_gain=self.fw_init_gain, add_identity=True)
@@ -175,13 +182,44 @@ class LaCTSWIGLULayer(nn.Module):
                 torch.randn(self.num_fw_heads, int(d_h), d_in)
                 / math.sqrt(d_in)
             )  # [num_fw_heads, d_h, d_in]
-        self.w1 = nn.Parameter(
-            torch.randn(self.num_fw_heads, int(d_out), d_h)
-            / math.sqrt(d_h)
-        )  # [num_fw_heads, d_out, d_h]
+        
+        if self.r == 1:
+            # Single layer: w1 outputs to d_out
+            self.w1 = nn.Parameter(
+                torch.randn(self.num_fw_heads, int(d_out), d_h)
+                / math.sqrt(d_h)
+            )  # [num_fw_heads, d_out, d_h]
+        elif self.r == 2:
+            # Two layers: first w1 outputs to d_in for residual connection
+            self.w1 = nn.Parameter(
+                torch.randn(self.num_fw_heads, int(d_in), d_h)
+                / math.sqrt(d_h)
+            )  # [num_fw_heads, d_in, d_h] - for residual connection
+            
+            # Second layer weights
+            if self.w0_w2_low_rank > 0:
+                self.w0_2 = LowRankFastWeight(self.num_fw_heads, d_h, d_in, self.w0_w2_low_rank, init_gain=self.fw_init_gain, add_identity=True)
+                self.w2_2 = LowRankFastWeight(self.num_fw_heads, d_h, d_in, self.w0_w2_low_rank, init_gain=self.fw_init_gain, add_identity=True)
+            else:
+                self.w0_2 = nn.Parameter(
+                    torch.randn(self.num_fw_heads, int(d_h), d_in)
+                    / math.sqrt(d_in)
+                )  # [num_fw_heads, d_h, d_in]
+                self.w2_2 = nn.Parameter(
+                    torch.randn(self.num_fw_heads, int(d_h), d_in)
+                    / math.sqrt(d_in)
+                )  # [num_fw_heads, d_h, d_in]
+            
+            self.w1_2 = nn.Parameter(
+                torch.randn(self.num_fw_heads, int(d_out), d_h)
+                / math.sqrt(d_h)
+            )  # [num_fw_heads, d_out, d_h]
         
         #### Per-Token LR parameterization. 
-        self.lr_dim = int(lr_dim * 3 * self.num_fw_heads)
+        # r=1: 3 learning rates per head (w0, w1, w2)
+        # r=2: 6 learning rates per head (w0_1, w1_1, w2_1, w0_2, w1_2, w2_2)
+        num_lrs_per_head = 3 if self.r == 1 else 6
+        self.lr_dim = int(lr_dim * num_lrs_per_head * self.num_fw_heads)
         self.lr_proj = nn.Linear(self.hidden_size, self.lr_dim)
         base_lr = 0.001
         # Lr parameterization and initialization
@@ -202,14 +240,27 @@ class LaCTSWIGLULayer(nn.Module):
         
         self.use_momentum = use_momentum
         if self.use_momentum:
-            self.momentum_proj = nn.Sequential(
-                nn.Linear(hidden_size, self.num_fw_heads),
-                nn.Sigmoid(),
-            )
+            if self.r == 1:
+                # Single momentum per head for r=1
+                self.momentum_proj = nn.Sequential(
+                    nn.Linear(hidden_size, self.num_fw_heads),
+                    nn.Sigmoid(),
+                )
+            else:  # r == 2
+                # Separate momentum for each layer when r=2
+                self.momentum_1_proj = nn.Sequential(
+                    nn.Linear(hidden_size, self.num_fw_heads),
+                    nn.Sigmoid(),
+                )
+                self.momentum_2_proj = nn.Sequential(
+                    nn.Linear(hidden_size, self.num_fw_heads),
+                    nn.Sigmoid(),
+                )
 
         self.ttt_loss_type = ttt_loss_type
         
         assert self.ttt_loss_type in ["dot_product"], f"Loss type {self.ttt_loss_type} not supported"
+        assert self.r in [1, 2], f"r must be 1 or 2, got {self.r}"
 
         
     def _rescale_qk(self, q, k):
@@ -360,14 +411,34 @@ class LaCTSWIGLULayer(nn.Module):
             fast_k = rearrange(fast_k, 'b s (n_h d) -> (b n_h) s d', n_h=self.num_fw_heads)
             #### RoPE done. ####
 
-        if self.w0_w2_low_rank > 0:
-            fw_w0 = self.w0().repeat(batch_size, 1, 1)
-            fw_w2 = self.w2().repeat(batch_size, 1, 1)
-        else:
-            fw_w0 = self.w0.repeat(batch_size, 1, 1) # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
-            fw_w2 = self.w2.repeat(batch_size, 1, 1) # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
-        
-        fw_w1 = self.w1.repeat(batch_size, 1, 1) # [nh, d_out, d_h] -> [b*nh, d_out, d_h]
+        # Prepare fast weights based on r value
+        if self.r == 1:
+            # Single layer weights
+            if self.w0_w2_low_rank > 0:
+                fw_w0 = self.w0().repeat(batch_size, 1, 1)
+                fw_w2 = self.w2().repeat(batch_size, 1, 1)
+            else:
+                fw_w0 = self.w0.repeat(batch_size, 1, 1) # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
+                fw_w2 = self.w2.repeat(batch_size, 1, 1) # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
+            
+            fw_w1 = self.w1.repeat(batch_size, 1, 1) # [nh, d_out, d_h] -> [b*nh, d_out, d_h]
+            
+        else:  # r == 2
+            # Two layer weights
+            # First layer
+            if self.w0_w2_low_rank > 0:
+                fw_w0_1 = self.w0().repeat(batch_size, 1, 1)
+                fw_w2_1 = self.w2().repeat(batch_size, 1, 1)
+                fw_w0_2 = self.w0_2().repeat(batch_size, 1, 1)
+                fw_w2_2 = self.w2_2().repeat(batch_size, 1, 1)
+            else:
+                fw_w0_1 = self.w0.repeat(batch_size, 1, 1)  # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
+                fw_w2_1 = self.w2.repeat(batch_size, 1, 1)  # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
+                fw_w0_2 = self.w0_2.repeat(batch_size, 1, 1)  # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
+                fw_w2_2 = self.w2_2.repeat(batch_size, 1, 1)  # [nh, d_h, d_in] -> [b*nh, d_h, d_in]
+            
+            fw_w1_1 = self.w1.repeat(batch_size, 1, 1)     # [nh, d_in, d_h] -> [b*nh, d_in, d_h] 
+            fw_w1_2 = self.w1_2.repeat(batch_size, 1, 1)   # [nh, d_out, d_h] -> [b*nh, d_out, d_h]
 
         lr = self.lr_proj(hidden_states) # [b, s, num_heads * lr_dim_per_head]
         if self.lr_parameterization == "mamba":
@@ -375,31 +446,75 @@ class LaCTSWIGLULayer(nn.Module):
         else:
             raise NotImplementedError(f"LR parameterization {self.lr_parameterization} not implemented")
         fw_lr = rearrange(lr, 'b s (n_h lr_dim) -> (b n_h) s lr_dim', n_h=self.num_fw_heads)
-        fw_lr1, fw_lr2, fw_lr3 = fw_lr.chunk(3, dim=-1)
+        
+        # Chunk learning rates based on r value
+        if self.r == 1:
+            fw_lr1, fw_lr2, fw_lr3 = fw_lr.chunk(3, dim=-1)
+        else:  # r == 2
+            fw_lr0_1, fw_lr1_1, fw_lr2_1, fw_lr0_2, fw_lr1_2, fw_lr2_2 = fw_lr.chunk(6, dim=-1)
 
+        # Handle momentum based on r value
         if self.use_momentum:
-            momentum = self.momentum_proj(hidden_states) # [b, s, nh]
-            momentum = rearrange(momentum, 'b s (n_h d) -> (b n_h) s d', n_h=self.num_fw_heads)
+            if self.r == 1:
+                momentum = self.momentum_proj(hidden_states) # [b, s, nh]
+                momentum = rearrange(momentum, 'b s (n_h d) -> (b n_h) s d', n_h=self.num_fw_heads)
+            else:  # r == 2
+                momentum_1 = self.momentum_1_proj(hidden_states) # [b, s, nh]
+                momentum_1 = rearrange(momentum_1, 'b s (n_h d) -> (b n_h) s d', n_h=self.num_fw_heads)
+                momentum_2 = self.momentum_2_proj(hidden_states) # [b, s, nh]  
+                momentum_2 = rearrange(momentum_2, 'b s (n_h d) -> (b n_h) s d', n_h=self.num_fw_heads)
         else:
-            momentum = None
+            if self.r == 1:
+                momentum = None
+            else:  # r == 2  
+                momentum_1 = None
+                momentum_2 = None
         
         # [b * nh, s, d_ttt_head]
-        if self.ttt_prenorm:
-            # pre-norm version of ttt.   state = state + f(norm(state))
-            fw_x = prenorm_block_causal_lact_swiglu(
-                fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
-                fw_lr1, fw_lr2, fw_lr3,
-                chunk_size=self.lact_chunk_size,
-                use_muon=self.use_muon,
-                momentum=momentum)
-        else:
-            # post-norm version of ttt.   state = norm(state + f(state))
-            fw_x = block_causal_lact_swiglu(
-                fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
-                fw_lr1, fw_lr2, fw_lr3,
-                chunk_size=self.lact_chunk_size,
-                use_muon=self.use_muon,
-                momentum=momentum)
+        if self.r == 1:
+            # Single layer TTT
+            if self.ttt_prenorm:
+                # pre-norm version of ttt.   state = state + f(norm(state))
+                fw_x = prenorm_block_causal_lact_swiglu(
+                    fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
+                    fw_lr1, fw_lr2, fw_lr3,
+                    chunk_size=self.lact_chunk_size,
+                    use_muon=self.use_muon,
+                    momentum=momentum)
+            else:
+                # post-norm version of ttt.   state = norm(state + f(state))
+                fw_x = block_causal_lact_swiglu(
+                    fw_w0, fw_w1, fw_w2, fast_q, fast_k, fast_v,
+                    fw_lr1, fw_lr2, fw_lr3,
+                    chunk_size=self.lact_chunk_size,
+                    use_muon=self.use_muon,
+                    momentum=momentum)
+        else:  # r == 2
+            # Two layer residual TTT
+            if self.ttt_prenorm:
+                # pre-norm version of 2-layer TTT
+                fw_x = prenorm_block_causal_lact_r2_residual_swiglu(
+                    fw_w0_1, fw_w1_1, fw_w2_1,  # First layer weights
+                    fw_w0_2, fw_w1_2, fw_w2_2,  # Second layer weights  
+                    fast_q, fast_k, fast_v,
+                    fw_lr0_1, fw_lr1_1, fw_lr2_1,  # First layer learning rates
+                    fw_lr0_2, fw_lr1_2, fw_lr2_2,  # Second layer learning rates
+                    chunk_size=self.lact_chunk_size,
+                    use_muon=self.use_muon,
+                    momentum_1=momentum_1,
+                    momentum_2=momentum_2)
+            else:
+                # post-norm version of 2-layer TTT
+                fw_x = block_causal_lact_r2_residual_swiglu(
+                    fw_w0_1, fw_w1_1, fw_w2_1,  # First layer weights
+                    fw_w0_2, fw_w1_2, fw_w2_2,  # Second layer weights  
+                    fast_q, fast_k, fast_v,
+                    fw_lr0_1, fw_lr1_1, fw_lr2_1,  # First layer learning rates
+                    fw_lr0_2, fw_lr1_2, fw_lr2_2,  # Second layer learning rates
+                    chunk_size=self.lact_chunk_size,
+                    use_muon=self.use_muon,
+                    momentum_1=momentum_1,
+                    momentum_2=momentum_2)
         
         # per-head output norm for ttt layer.
         ttt_x_normed = self.ttt_norm(fw_x)

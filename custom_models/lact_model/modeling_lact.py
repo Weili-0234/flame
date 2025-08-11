@@ -61,7 +61,9 @@ class LaCTBlock(nn.Module):
             w0_w2_low_rank=config.w0_w2_low_rank,
             use_momentum=config.use_momentum,
             ttt_loss_type=config.ttt_loss_type,
-            fw_init_gain=config.fw_init_gain
+            fw_init_gain=config.fw_init_gain,
+            r=config.r,
+            residual_ttt=config.residual_ttt
         )
 
         self.mlp_norm = (RMSNorm if config.fuse_norm else nn.RMSNorm)(config.hidden_size, eps=config.norm_eps)
@@ -167,8 +169,9 @@ class LaCTPreTrainedModel(PreTrainedModel):
             nn.init.ones_(module.qk_scale)
             nn.init.zeros_(module.qk_offset)
 
-            logger.info(f"in PreTrainedModel initialize fast weights for LaCTSWIGLULayer")
-            # init w0, w1, w2
+            logger.info(f"in PreTrainedModel initialize fast weights for LaCTSWIGLULayer, r={module.r}")
+            
+            # Initialize first layer weights (always present)
             if module.w0_w2_low_rank > 0:
                 module.w0._init_weights()
                 module.w2._init_weights()
@@ -176,8 +179,18 @@ class LaCTPreTrainedModel(PreTrainedModel):
                 nn.init.normal_(module.w0, mean=0.0, std=1.0 / math.sqrt(module.fw_head_dim))
                 nn.init.normal_(module.w2, mean=0.0, std=1.0 / math.sqrt(module.fw_head_dim))
 
-        
             nn.init.normal_(module.w1, mean=0.0, std=1.0/math.sqrt(module.d_h))
+            
+            # Initialize second layer weights if r=2
+            if module.r == 2:
+                if module.w0_w2_low_rank > 0:
+                    module.w0_2._init_weights()
+                    module.w2_2._init_weights()  
+                else:
+                    nn.init.normal_(module.w0_2, mean=0.0, std=1.0 / math.sqrt(module.fw_head_dim))
+                    nn.init.normal_(module.w2_2, mean=0.0, std=1.0 / math.sqrt(module.fw_head_dim))
+                
+                nn.init.normal_(module.w1_2, mean=0.0, std=1.0/math.sqrt(module.d_h))
 
 
 

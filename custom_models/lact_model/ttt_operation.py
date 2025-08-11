@@ -1,6 +1,14 @@
 import torch.nn.functional as F
 import torch
 
+# Import the 2-layer residual functions
+try:
+    from .ttt_r2_operation import block_causal_lact_r2_residual_swiglu, prenorm_block_causal_lact_r2_residual_swiglu
+except ImportError:
+    # Fallback if the functions are not available
+    block_causal_lact_r2_residual_swiglu = None
+    prenorm_block_causal_lact_r2_residual_swiglu = None
+
 @torch.compile()
 def silu_backprop(dy: torch.Tensor, x: torch.Tensor):
     """

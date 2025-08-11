@@ -41,6 +41,8 @@ class LaCTSWIGLUConfig(PretrainedConfig):
         # postnorm ttt:  state = norm(state + f(state)
         ttt_nope: bool = False, # if True, no positional encoding for query and key used in ttt.  
         w0_w2_low_rank: int = -1, # -1 means fully learnable.  > 1 means low rank parameterization of the initial learnable weights. 
+        r: int = 1, # number of SwiGLU layers in TTT-MLP: 1=original design, 2=2-layer with residual connections
+        residual_ttt: bool = True, # whether to use residual connections between TTT-MLP layers (only used when r=2)
         window_size: int = 2048,
         rope_theta: Optional[float] = 10000.,
         max_position_embeddings: int = 2048,
@@ -100,6 +102,8 @@ class LaCTSWIGLUConfig(PretrainedConfig):
         self.use_momentum = use_momentum
         self.ttt_loss_type = ttt_loss_type
         self.w0_w2_low_rank = w0_w2_low_rank
+        self.r = r
+        self.residual_ttt = residual_ttt
         self.fw_init_gain = fw_init_gain
         super().__init__(
             pad_token_id=pad_token_id,
