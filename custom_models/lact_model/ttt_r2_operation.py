@@ -1,6 +1,10 @@
 """
-Corrected implementation of 2-layer residual SwiGLU TTT function.
-This addresses all four critical bugs identified by the user.
+2-layer residual SwiGLU TTT function with all critical bugs fixed.
+This addresses all four critical bugs:
+- Bug #1: Use correct negative dot product loss gradient
+- Bug #2: Correctly accumulate gradients from residual paths
+- Bug #3: Eliminate redundant forward pass computation  
+- Bug #4: Integrate learning rates directly into gradient calculations
 """
 
 import torch
@@ -8,7 +12,7 @@ import torch.nn.functional as F
 from .ttt_operation import silu_backprop, l2_norm, zeropower_via_newtonschulz5
 
 
-def block_causal_lact_r2_residual_swiglu_corrected(
+def block_causal_lact_r2_residual_swiglu(
     # First layer weights
     w0_1: torch.Tensor,  # [b, d_h, d_in]
     w1_1: torch.Tensor,  # [b, d_in, d_h] - note d_in for residual connection
@@ -244,7 +248,7 @@ def block_causal_lact_r2_residual_swiglu_corrected(
     return output.transpose(1, 2)  # [b, l, d_out]
 
 
-def prenorm_block_causal_lact_r2_residual_swiglu_corrected(
+def prenorm_block_causal_lact_r2_residual_swiglu(
     # First layer weights
     w0_1: torch.Tensor,  # [b, d_h, d_in]
     w1_1: torch.Tensor,  # [b, d_in, d_h] - note d_in for residual connection
@@ -270,10 +274,16 @@ def prenorm_block_causal_lact_r2_residual_swiglu_corrected(
     momentum_2: torch.Tensor = None, # [b, s, 1] - momentum for second layer
 ):
     """
-    CORRECTED Prenorm version with all four bugs fixed.
+    Prenorm version of 2-layer residual SwiGLU TTT with all critical bugs fixed.
     
     This follows the same bug fixes as the postnorm version but updates
     the main weights and then applies normalization.
+    
+    All four critical bugs are fixed:
+    - Bug #1: Use correct negative dot product loss gradient (-vi)
+    - Bug #2: Correctly accumulate gradients from residual paths
+    - Bug #3: Eliminate redundant forward pass computation  
+    - Bug #4: Integrate learning rates directly into gradient calculations
     """
     
     # Store original norms for normalization  
